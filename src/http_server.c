@@ -31,8 +31,8 @@ void handle_client(int client_sock,Storage* store){
 		char response[BUFFER_SIZE];
 		snprintf(response,sizeof(response),
 			"HTTP/1.0 400 Bad Request\r\n"
-			"Content_Type: application/json\r\n"
-			"content-Length: %zu\r\n"
+			"Content-Type: application/json\r\n"
+			"Content-Length: %zu\r\n"
 			"\r\n"
 			"%s",strlen(msg),msg);
 		write(client_sock,response,strlen(response));
@@ -64,8 +64,8 @@ void handle_client(int client_sock,Storage* store){
 		char response[BUFFER_SIZE * 2];
 		snprintf(response,sizeof(response),
 				"HTTP/1.0 200 OK\r\n"
-				"Content_Type: application/json\r\n"
-				"content-Length: %zu\r\n"
+				"Content-Type: application/json\r\n"
+				"Content-Length: %zu\r\n"
 				"\r\n"
 				"%s",strlen(msg),msg);
 		write(client_sock,response,strlen(response));

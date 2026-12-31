@@ -23,60 +23,100 @@ static void handle_health(Storage* store,const char* body,char* response,int max
 	snprintf(response,max_len,"{\"status\":\"ok\"}\n");
 }
 
+/*
+ * 依次在以下位置查找静态文件：
+ *   1. 环境变量 MINIKV_WEB_ROOT 指定的目录
+ *   2. 当前目录的上一级目录下的 web/（在 build/ 目录中运行时）
+ *   3. 当前目录下的 web/（在仓库根目录或发布包根目录中运行时）
+ */
+static FILE* open_web_file(const char* path,char* resolved,size_t resolved_len){
+	const char* env_root = getenv("MINIKV_WEB_ROOT");
+	char candidate[512];
+
+	if(env_root && env_root[0]){
+		snprintf(candidate,sizeof(candidate),"%s%s",env_root,path);
+		FILE* file = fopen(candidate,"rb");
+		if(file){
+			snprintf(resolved,resolved_len,"%s",candidate);
+			return file;
+		}
+	}
+
+	const char* prefixes[] = {"..","."};
+	for(size_t i = 0;i < sizeof(prefixes)/sizeof(prefixes[0]);i++){
+		snprintf(candidate,sizeof(candidate),"%s/web%s",prefixes[i],path);
+		FILE* file = fopen(candidate,"rb");
+		if(file){
+			snprintf(resolved,resolved_len,"%s",candidate);
+			return file;
+		}
+	}
+
+	return NULL;
+}
+
 static void handle_index(Storage* store,const char* body,char* response,int max_len){
 	(void)store;
 	(void)body;
 
-	FILE* file = fopen("../web/index.html","r");
+	char filepath[512];
+	FILE* file = open_web_file("/index.html",filepath,sizeof(filepath));
 	if(!file){
-		snprintf(response,max_len,"{\"error\":\"index.html not found\"}\n");
+		snprintf(response,max_len,"HTTP/1.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":\"index.html not found\"}\n");
 		return;
 	}
 
 	char file_content[8192];
 	size_t bytes_read = fread(file_content,1,sizeof(file_content) - 1,file);
-	if(bytes_read < 0){
-		snprintf(response,max_len,"{\"error\":\"Failed to read index.html\"}\n");
-		fclose(file);
+	file_content[bytes_read] = '\0';
+	fclose(file);
+
+	size_t header_len = (size_t)snprintf(response,max_len,
+			"HTTP/1.0 200 OK\r\n"
+			"Content-Type: text/html; charset=utf-8\r\n"
+			"Content-Length: %zu\r\n"
+			"\r\n",bytes_read);
+
+	if(header_len + bytes_read >= (size_t)max_len){
+		snprintf(response,max_len,"HTTP/1.0 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"index.html too large\"}\n");
 		return;
 	}
 
-	file_content[bytes_read] = '\0';
-
-	snprintf(response,max_len,
-			"HTTP/1.0 200 OK\r\n"
-			"Conten-Type: text/html\r\n"
-			"Conten-Length: %zu\r\n"
-			"\r\n"
-			"%s",bytes_read,file_content);
-
-	fclose(file);
+	memcpy(response + header_len,file_content,bytes_read);
+	response[header_len + bytes_read] = '\0';
 }
 
 static void handle_static(Storage* store,const char* body,char* response,int max_len,const char* path){
 	(void)store;
 	(void)body;
 
-	char filepath[256];
-	snprintf(filepath,sizeof(filepath),"../web%s",path);
+	if(strstr(path,"..")){
+		snprintf(response,max_len,"HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nBad Request");
+		return;
+	}
 
-	FILE* file = fopen(filepath,"rb");
+	char filepath[512];
+	FILE* file = open_web_file(path,filepath,sizeof(filepath));
 	if(!file){
-		snprintf(response,max_len,"HTTP/1.0 404 Not Found\r\nConten-Type: text/plain\r\n\r\nFile not found");
+		snprintf(response,max_len,"HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nFile not found");
 		return;
 	}
 
 	struct stat st;
-	stat(filepath,&st);
-	size_t file_size = st.st_size;
+	if(stat(filepath,&st) != 0 || st.st_size < 0){
+		fclose(file);
+		snprintf(response,max_len,"HTTP/1.0 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nInternal error");
+		return;
+	}
+	size_t file_size = (size_t)st.st_size;
 
 	const char* content_type = "application/octet-stream";
 	if(strstr(path,".css")){
-		content_type = "text/css";
+		content_type = "text/css; charset=utf-8";
 	} else if (strstr(path,".js")){
-		content_type = "application/javascript";	
+		content_type = "application/javascript; charset=utf-8";
 	} else if (strstr(path,".html")){
-		content_type = "text/html";
+		content_type = "text/html; charset=utf-8";
 	} else if (strstr(path,".png")){
 		content_type = "image/png";
 	} else if (strstr(path,".jpg")){
@@ -86,18 +126,31 @@ static void handle_static(Storage* store,const char* body,char* response,int max
 	}
 
 	char* file_content = malloc(file_size + 1);
-	fread(file_content,1,file_size,file);
-	file_content[file_size] = '\0';
+	if(!file_content){
+		fclose(file);
+		snprintf(response,max_len,"HTTP/1.0 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nOut of memory");
+		return;
+	}
+	size_t bytes_read = fread(file_content,1,file_size,file);
+	file_content[bytes_read] = '\0';
 	fclose(file);
+	file_size = bytes_read;
 
-	snprintf(response,max_len,
+	size_t header_len = (size_t)snprintf(response,max_len,
 			"HTTP/1.0 200 OK\r\n"
-			"Conten-Type: %s\r\n"
-			"Conten-Length: %zu\r\n"
+			"Content-Type: %s\r\n"
+			"Content-Length: %zu\r\n"
 			"\r\n",content_type,file_size);
-	memcpy(response + strlen(response),file_content,file_size);
-	response[strlen(response) + file_size] = '\0';
-	
+
+	if(header_len + file_size >= (size_t)max_len){
+		free(file_content);
+		snprintf(response,max_len,"HTTP/1.0 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nFile too large");
+		return;
+	}
+
+	memcpy(response + header_len,file_content,file_size);
+	response[header_len + file_size] = '\0';
+
 	free(file_content);
 }
 

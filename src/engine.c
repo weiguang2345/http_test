@@ -12,7 +12,7 @@ ExecutionResult engine_execute(Storage* storage,const KvCommand* cmd){
 				snprintf(result.message,sizeof(result.message),"{\"status\":\"ok\"}");
 				result.code = 0;
 			} else {
-				snprintf(result.message,sizeof(result.message),"{\"error\":\"set failde\"}");
+				snprintf(result.message,sizeof(result.message),"{\"error\":\"set failed\"}");
 				result.code = -1;
 			}
 			break;
