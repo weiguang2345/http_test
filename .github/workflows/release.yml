@@ -1,0 +1,108 @@
+name: MiniKV Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, for example v1.0.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+concurrency:
+  group: minikv-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends check libsubunit-dev
+      - name: Check tag matches project version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^project(MiniKV VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ -z "$version" ]; then
+            echo "Could not read project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "Release tag $RELEASE_TAG does not match project version v$version" >&2
+            exit 1
+          fi
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMINIKV_STATIC=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          test -x build/test_storage
+          ctest --test-dir build --output-on-failure
+      - name: Verify release binary runs
+        run: |
+          set -euo pipefail
+          file build/minikv
+          printf '1\nSET hello world\nGET hello\n' | ./build/minikv | grep -q '{"value":"world"}'
+      - name: Package release files
+        run: |
+          set -euo pipefail
+          name="minikv-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp build/minikv "dist/$name/"
+          cp -r web docs "dist/$name/"
+          cp README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Upload release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ env.RELEASE_TAG }}
+          path: dist/
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh run download "$GITHUB_RUN_ID" --name "release-${RELEASE_TAG}" --dir dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/minikv-*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/minikv-*.tar.gz dist/SHA256SUMS \
+              --title "MiniKV ${RELEASE_TAG}" --generate-notes --verify-tag
+          fi

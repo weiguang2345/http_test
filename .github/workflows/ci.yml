@@ -1,0 +1,75 @@
+name: MiniKV CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minikv-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends check libsubunit-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          test -x build/test_storage
+          ctest --test-dir build --output-on-failure
+      - name: Smoke test CLI and HTTP modes
+        run: |
+          set -euo pipefail
+          echo '--- CLI mode'
+          printf '1\nSET hello world\nGET hello\n' | ./build/minikv > cli.out
+          cat cli.out
+          grep -q '{"value":"world"}' cli.out
+
+          echo '--- HTTP mode'
+          (
+            cd build
+            printf '2\n' | ./minikv > ../http.out 2>&1 &
+            server_pid=$!
+            trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+            for _ in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+            echo '--- /api/health'
+            curl -fsS http://127.0.0.1:8080/api/health
+            echo '--- /api/query SET'
+            curl -fsS -X POST --data 'SET city wuhan' http://127.0.0.1:8080/api/query
+            echo '--- /api/query GET'
+            curl -fsS -X POST --data 'GET city' http://127.0.0.1:8080/api/query | tee get.out
+            grep -q '{"value":"wuhan"}' get.out
+            echo '--- /'
+            curl -fsS http://127.0.0.1:8080/ | grep -q 'MiniKV'
+            echo '--- /style.css'
+            curl -fsS http://127.0.0.1:8080/style.css | grep -q 'console'
+            echo '--- /app.js'
+            curl -fsS http://127.0.0.1:8080/app.js | grep -q 'sendQuery'
+            echo 'Smoke test passed'
+          )
+          cat http.out || true
